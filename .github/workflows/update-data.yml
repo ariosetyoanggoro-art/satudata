@@ -1,0 +1,89 @@
+name: Update Data
+
+on:
+  schedule:
+    - cron: '0 2 * * *'  # Setiap hari jam 02:00 UTC (09:00 WIB)
+  workflow_dispatch:       # Bisa dijalankan manual
+
+permissions:
+  contents: write
+
+jobs:
+  update-data:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch latest data from API
+        run: |
+          echo "Fetching data from Open Data Tulungagung API..."
+          curl -s "https://opendata.tulungagung.go.id/api/3/action/package_search?rows=200" -o raw_response.json
+
+          # Validate JSON
+          if ! python3 -c "import json; json.load(open('raw_response.json'))" 2>/dev/null; then
+            echo "❌ Invalid JSON response, skipping update."
+            exit 0
+          fi
+
+          # Extract and compact the data
+          python3 << 'EOF'
+          import json, sys
+          
+          with open('raw_response.json', 'r') as f:
+              data = json.load(f)
+          
+          if not data.get('success') or not data.get('result', {}).get('results'):
+              print("❌ API returned unsuccessful or empty results, skipping.")
+              sys.exit(0)
+          
+          results = data['result']['results']
+          compact = []
+          for d in results:
+              compact.append({
+                  "name": d.get("name", ""),
+                  "title": d.get("title", ""),
+                  "notes": d.get("notes", ""),
+                  "org": d.get("organization", {}).get("title", "") if d.get("organization") else "",
+                  "author": d.get("author", ""),
+                  "maintainer": d.get("maintainer", ""),
+                  "num_resources": d.get("num_resources", 0),
+                  "num_tags": d.get("num_tags", 0),
+                  "metadata_created": d.get("metadata_created", ""),
+                  "metadata_modified": d.get("metadata_modified", ""),
+                  "resources": [
+                      {
+                          "name": r.get("name", ""),
+                          "format": r.get("format", ""),
+                          "size": r.get("size", 0),
+                          "url": r.get("url", ""),
+                          "description": r.get("description", "")
+                      }
+                      for r in d.get("resources", [])
+                  ],
+                  "tags": [t.get("display_name", t.get("name", "")) for t in d.get("tags", [])]
+              })
+          
+          with open('data.js', 'w', encoding='utf-8') as f:
+              f.write('const DATASETS = ')
+              json.dump(compact, f, ensure_ascii=False, separators=(',', ':'))
+              f.write(';\n')
+          
+          print(f"✅ Successfully extracted {len(compact)} datasets")
+          EOF
+
+          # Cleanup
+          rm -f raw_response.json
+
+      - name: Commit and push if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data.js
+          if git diff --staged --quiet; then
+            echo "📌 No changes detected, skipping commit."
+          else
+            git commit -m "🔄 Auto-update data $(date +'%Y-%m-%d %H:%M UTC')"
+            git push
+            echo "✅ Data updated and pushed!"
+          fi
